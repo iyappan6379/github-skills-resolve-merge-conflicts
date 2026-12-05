@@ -6,6 +6,7 @@ on:
       - closed
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,14 +15,55 @@ permissions:
 
 env:
   REVIEW_FILE: ".github/steps/x-review.md"
+  EXERCISE_TOOLKIT_REF: f0b137c9e640394c4744289cc62d99e3390e2a1d
 
 jobs:
   find_exercise:
     if: |
-      github.event.pull_request.merged == true &&
-      github.head_ref == 'my-resume'
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+      github.head_ref == 'my-resume')
     name: Find Exercise Issue
-    uses: skills/exercise-toolkit/.github/workflows/find-exercise-issue.yml@v0.7.0
+    runs-on: ubuntu-latest
+
+    outputs:
+      issue-url: ${{ steps.find-exercise-issue.outputs.ISSUE_URL }}
+      issue-number: ${{ steps.find-exercise-issue.outputs.ISSUE_NUMBER }}
+
+    steps:
+      - id: find-exercise-issue
+        uses: actions/github-script@v7
+        env:
+          ISSUE_TITLE_PREFIX: 'Exercise'
+        with:
+          script: |
+            const response = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'all',
+              sort: 'created',
+              direction: 'desc',
+              per_page: 50
+            });
+
+            // Get just the issues, not pull requests
+            const issues = response.data.filter(item => !item.pull_request);
+
+            // Start a collapsible group in the logs
+            core.startGroup(`Found ${issues.length} open issues in total`);
+            issues.forEach(issue => {
+              core.info(`#${issue.number}: ${issue.html_url}`);
+            });
+            core.endGroup();
+
+            const issue = issues.find(issue => issue.title.includes(process.env.ISSUE_TITLE_PREFIX));
+            if (!issue) {
+              throw new Error('No exercise issue found');
+            }
+            core.info(`Exercise issue found: #${issue.number} (${issue.html_url})`);
+
+            core.setOutput('ISSUE_URL', issue.html_url);
+            core.setOutput('ISSUE_NUMBER', issue.number);
 
   post_review_content:
     name: Post review content
@@ -54,9 +96,77 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  finish_exercise:
-    name: Finish Exercise
+  update_readme:
+    name: Update README with congratulations
     needs: [find_exercise, post_review_content]
-    uses: skills/exercise-toolkit/.github/workflows/finish-exercise.yml@v0.7.0
-    with:
-      issue-url: ${{ needs.find_exercise.outputs.issue-url }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Get response templates
+        uses: actions/checkout@v4
+        with:
+          repository: skills/exercise-toolkit
+          path: exercise-toolkit
+          ref: ${{ env.EXERCISE_TOOLKIT_REF }}
+
+      - name: Build congratulations message from template
+        id: build-new-readme
+        uses: skills/action-text-variables@v3
+        with:
+          template-file: exercise-toolkit/markdown-templates/readme/exercise-finished.md
+          template-vars: |
+            login: ${{ github.actor }}
+            issue_url: ${{ needs.find_exercise.outputs.issue-url }}
+            exercise_title: ""
+            repository_url: https://github.com/${{ github.repository }}
+
+      - name: Overwrite README
+        env:
+          README_TEXT: ${{ steps.build-new-readme.outputs.updated-text }}
+        run: echo "$README_TEXT" > README.md
+
+      - name: Update README - congratulations
+        uses: EndBug/add-and-commit@v9
+        with:
+          add: "README.md"
+          message: "Congratulations! 🎉"
+          default_author: github_actions
+
+  finish_issue:
+    name: Comment and close issue
+    needs: [find_exercise, post_review_content]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get response templates
+        uses: actions/checkout@v4
+        with:
+          repository: skills/exercise-toolkit
+          path: exercise-toolkit
+          ref: ${{ env.EXERCISE_TOOLKIT_REF }}
+
+      - name: Build message - exercise finished
+        id: build-finish-message
+        uses: skills/action-text-variables@v3
+        with:
+          template-file: exercise-toolkit/markdown-templates/step-feedback/exercise-finished.md
+          template-vars: |
+            login: ${{ github.actor }}
+            repo_full_name: ${{ github.repository }}
+
+      - name: Create comment - exercise finished
+        run: |
+          gh issue comment "${{ needs.find_exercise.outputs.issue-url }}" \
+            --body "${{ steps.build-finish-message.outputs.updated-text }}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Close issue
+        run: gh issue close "${{ needs.find_exercise.outputs.issue-url }}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
